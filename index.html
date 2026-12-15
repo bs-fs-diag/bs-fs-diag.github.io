@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fullscreen diagnostic v2</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: #111; color: #eee; font: 16px/1.4 system-ui, sans-serif; }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; }
+  h2 { font-size: 1rem; margin: 18px 0 6px; }
+  .sub { color: #9aa4ad; font-size: 0.85rem; margin: 0 0 14px; }
+  button { display: block; width: 100%; min-height: 64px; margin: 0 0 10px; padding: 10px; border: 2px solid #d8dee4; border-radius: 12px; background: #263240; color: #fff; font: 700 1.05rem system-ui, sans-serif; touch-action: manipulation; }
+  button small { display: block; font-weight: 400; font-size: 0.8rem; color: #c9d1d9; margin-top: 2px; }
+  button.minor { min-height: 48px; background: #1b222a; font-size: 0.95rem; }
+  button.eng { background: #2b2233; border-color: #8b7aa8; }
+  button:disabled { opacity: 0.45; }
+  .row { display: flex; gap: 8px; }
+  .row button { flex: 1; }
+  .box { border: 1px solid #3a4048; border-radius: 10px; padding: 10px; margin: 10px 0; }
+  .eng-label { color: #c9b8e8; font-weight: 700; font-size: 0.8rem; letter-spacing: 0.04em; }
+  .verdict { font-weight: 700; padding: 8px 10px; border-radius: 8px; margin: 6px 0; }
+  .ok { background: #12391f; } .bad { background: #4a1616; } .meh { background: #3a3315; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin-bottom: 8px; }
+  td { padding: 3px 4px; border-bottom: 1px solid #2a2f35; vertical-align: top; word-break: break-word; }
+  td:first-child { color: #9aa4ad; width: 46%; }
+  #copied { color: #7ee787; font-size: 0.85rem; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<h1>Fullscreen diagnostic</h1>
+<p class="sub">fs-diag v2. A throwaway engineering page, separate from the Observatory experiment: no trials, no stimuli, no data saved or sent anywhere.</p>
+
+<div class="box">
+  <button id="btnPrimary">TEST FULLSCREEN<small>Primary test: tap this first</small></button>
+  <div id="primaryOut"></div>
+</div>
+
+<div class="row">
+  <button id="btnExit" class="minor">Exit fullscreen</button>
+  <button id="btnCopy" class="minor">Copy results</button>
+</div>
+<div id="copied"></div>
+
+<div class="box">
+  <div class="eng-label">ENGINEERING ONLY: OPTIONAL COMPARATOR</div>
+  <p class="sub" style="margin:4px 0 8px">Reproduces touch.3's START pathway: finger-down resolves a wait, then fullscreen is requested straight afterwards. Not part of River's progression. Reload the page before using it, so the primary test can't influence it.</p>
+  <button id="btnEng" class="eng">START (engineering comparator)<small>finger-down → wait resolves → requestFullscreen()</small></button>
+  <div id="engOut"></div>
+</div>
+
+<h2>This page's environment</h2>
+<table id="env"></table>
+
+<script>
+(() => {
+  const PAGE = 'fs-diag v2';
+  const attempts = { primary: null, engineering: null };
+  const events = [];
+  const t0 = performance.now();
+  const ms = () => Math.round(performance.now() - t0);
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const fsName = () => (document.fullscreenElement ? document.fullscreenElement.tagName : null);
+  const activation = () => (navigator.userActivation ? { isActive: navigator.userActivation.isActive, hasBeenActive: navigator.userActivation.hasBeenActive } : 'navigator.userActivation not supported');
+  const displayMode = () => ['fullscreen', 'standalone', 'minimal-ui', 'browser'].find(m => matchMedia(`(display-mode: ${m})`).matches) || 'unknown';
+  const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+  const sleep = n => new Promise(r => setTimeout(r, n));
+  let anyAttemptThisLoad = false;
+
+  function env() {
+    let inFrame; try { inFrame = window.top !== window.self; } catch { inFrame = 'cross-origin frame'; }
+    let policy = 'not exposed';
+    try { const fp = document.permissionsPolicy || document.featurePolicy; if (fp && fp.allowsFeature) policy = fp.allowsFeature('fullscreen'); } catch (e) { policy = 'error: ' + e.name; }
+    return {
+      page: PAGE, url: location.href, referrer: document.referrer || '(none)', user_agent: navigator.userAgent,
+      in_iframe: inFrame, display_mode: displayMode(), fullscreenEnabled: document.fullscreenEnabled,
+      requestFullscreen_type: typeof document.documentElement.requestFullscreen,
+      permissions_policy_allows_fullscreen: policy, user_activation_now: activation(),
+      viewport: `${innerWidth}x${innerHeight}`, screen: `${screen.width}x${screen.height}`,
+      device_pixel_ratio: devicePixelRatio, orientation: screen.orientation ? screen.orientation.type : 'n/a',
+      maxTouchPoints: navigator.maxTouchPoints, fullscreenElement_now: fsName(), loaded_at: new Date().toISOString()
+    };
+  }
+  function renderEnv() {
+    $('env').innerHTML = Object.entries(env()).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</td></tr>`).join('');
+  }
+
+  function render(kind) {
+    const a = attempts[kind]; if (!a) return;
+    const out = $(kind === 'primary' ? 'primaryOut' : 'engOut');
+    const label = kind === 'primary' ? 'Primary' : 'Engineering comparator';
+    let cls = 'meh', head = `${label}: waiting for the screen to settle…`;
+    if (a.settled) {
+      cls = a.PASS ? 'ok' : 'bad';
+      head = a.PASS ? `${label}: PASS (page is actually fullscreen)` : `${label}: FAIL (page is not fullscreen)`;
+    }
+    const rows = {
+      'triggered by': a.trigger,
+      'event.isTrusted': a.isTrusted,
+      'pointer type': a.pointerType,
+      'userActivation.isActive at call': a.activation_at_call.isActive ?? JSON.stringify(a.activation_at_call),
+      'userActivation.hasBeenActive at call': a.activation_at_call.hasBeenActive ?? '—',
+      'fullscreenEnabled at call': a.fullscreenEnabled_at_call,
+      'fullscreenElement before call': a.fullscreenElement_before ?? 'null',
+      'requestFullscreen() promise': a.promise_outcome,
+      'error name': a.error_name ?? '—',
+      'error message': a.error_message ?? '—',
+      'fullscreenchange events': a.fullscreenchange_count,
+      'fullscreenerror events': a.fullscreenerror_count,
+      'viewport after settling': a.viewport_after ?? '…',
+      'fullscreenElement === documentElement (settled)': a.settled ? a.fullscreenElement_is_documentElement : '…',
+      'time (ms since load)': a.t
+    };
+    out.innerHTML = `<div class="verdict ${cls}">${esc(head)}</div><table>${Object.entries(rows).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>`;
+  }
+
+  function begin(kind, trigger, ev) {
+    anyAttemptThisLoad = true;
+    $('btnEng').disabled = true;
+    const a = {
+      page: PAGE, kind, trigger, t: ms(),
+      isTrusted: ev.isTrusted, pointerType: ev.pointerType || '(click event)',
+      activation_at_call: activation(),
+      fullscreenEnabled_at_call: document.fullscreenEnabled,
+      fullscreenElement_before: fsName(),
+      promise_outcome: 'pending', error_name: null, error_message: null,
+      fullscreenchange_count: 0, fullscreenerror_count: 0,
+      viewport_after: null, fullscreenElement_is_documentElement: null, settled: false, PASS: false
+    };
+    attempts[kind] = a;
+    return a;
+  }
+
+  // Settle: wait for the promise, then up to 1.5 s for fullscreenchange,
+  // then two frames and 400 ms so the viewport finishes resizing.
+  async function settle(a, promise) {
+    render(a.kind);
+    try { await promise; a.promise_outcome = 'resolved'; }
+    catch (err) { a.promise_outcome = 'rejected'; a.error_name = err && err.name ? err.name : String(err); a.error_message = err && err.message ? err.message : ''; }
+    render(a.kind);
+    const deadline = performance.now() + 1500;
+    while (a.fullscreenchange_count === 0 && a.fullscreenerror_count === 0 && performance.now() < deadline) await sleep(50);
+    await nextFrame(); await nextFrame(); await sleep(400);
+    a.viewport_after = `${innerWidth}x${innerHeight}`;
+    a.fullscreenElement_is_documentElement = document.fullscreenElement === document.documentElement;
+    a.PASS = a.fullscreenElement_is_documentElement;
+    a.settled = true;
+    render(a.kind); renderEnv();
+  }
+
+  function callRequest() {
+    if (typeof document.documentElement.requestFullscreen !== 'function') return Promise.reject(new TypeError('document.documentElement.requestFullscreen is not a function'));
+    return document.documentElement.requestFullscreen(); // same call, no options, as touch.3
+  }
+
+  // 1. PRIMARY: everything happens synchronously inside the click handler.
+  $('btnPrimary').addEventListener('click', ev => {
+    const a = begin('primary', 'click handler (direct call)', ev);
+    const p = callRequest();
+    settle(a, p);
+  });
+
+  // 2. ENGINEERING COMPARATOR: mirrors touch.3, where a pointerdown on the
+  // control strip resolves waitForContinue(), and the awaiting code then
+  // calls requestFullscreen().
+  let continueResolver = null;
+  function waitForContinue() { return new Promise(resolve => { continueResolver = resolve; }); }
+  $('btnEng').addEventListener('pointerdown', ev => {
+    if (!continueResolver) return;
+    const resolve = continueResolver; continueResolver = null;
+    resolve(ev);
+  });
+  (async () => {
+    const ev = await waitForContinue();
+    const a = begin('engineering', 'pointerdown → resolved wait → requestFullscreen()', ev);
+    const p = callRequest();
+    settle(a, p);
+  })();
+
+  $('btnExit').addEventListener('click', async () => {
+    try { if (document.fullscreenElement) await document.exitFullscreen(); } catch {}
+    setTimeout(renderEnv, 400);
+  });
+  $('btnCopy').addEventListener('click', async () => {
+    const text = JSON.stringify({ environment: env(), attempts, events }, null, 2);
+    try { await navigator.clipboard.writeText(text); $('copied').textContent = 'Copied: paste it to Dipper or Kes.'; }
+    catch { $('copied').textContent = 'Copy was blocked: take a screenshot instead.'; }
+  });
+
+  document.addEventListener('fullscreenchange', () => {
+    events.push({ t: ms(), type: 'fullscreenchange', fullscreenElement: fsName() });
+    for (const k of ['primary', 'engineering']) if (attempts[k] && !attempts[k].settled) attempts[k].fullscreenchange_count += 1;
+    renderEnv();
+  });
+  document.addEventListener('fullscreenerror', () => {
+    events.push({ t: ms(), type: 'fullscreenerror' });
+    for (const k of ['primary', 'engineering']) if (attempts[k] && !attempts[k].settled) attempts[k].fullscreenerror_count += 1;
+  });
+  renderEnv();
+})();
+</script>
+</body>
+</html>
